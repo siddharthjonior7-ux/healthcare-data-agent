@@ -3,3 +3,6 @@ __pycache__/
 .venv/
 .env
 agent_log.jsonl
+
+diabetic_data.csv
+IDs_mapping.csv

@@ -8,6 +8,13 @@ mcp = MCPServer("hospital-data")
 DB_FILE = Path(__file__).resolve().parent / "hospital.db"
 DB_URI = DB_FILE.as_uri() + "?mode=ro"   # mode=ro -> the database refuses all writes
 
+NOTES = """About the data: real, de-identified records of diabetic patients' hospital stays from 130 US hospitals, 1999-2008 (UCI Diabetes 130-US Hospitals dataset, CC BY 4.0).
+Each row of encounters is ONE hospital stay, not one person. For "patients" use COUNT(DISTINCT patient_nbr). For "stays", "encounters" or "admissions" use COUNT(*).
+"Readmission rate" with no other detail means the 30-day rate: ROUND(100.0 * AVG(readmitted_30d), 1). Work out any percentage as 100.0 * AVG(a 0/1 column).
+Include died_or_hospice rows unless the user asks to leave them out (those patients cannot be readmitted).
+Small groups give unreliable rates, so always say how many stays a rate is based on.
+NOT in the data: costs or charges, weight, insurance, dates or years, doctor or hospital names, lab values other than a1c_result."""
+
 
 def open_db_readonly():
     return sqlite3.connect(DB_URI, uri=True)
@@ -16,12 +23,12 @@ def open_db_readonly():
 # ---------- TOOLS: things the AI can DO ----------
 @mcp.tool()
 def get_schema() -> dict:
-    """Get the tables and columns of the hospital database. Call this FIRST, before writing any SQL."""
+    """Get the table columns and notes about the data. The app already loads this at the start of every question."""
     con = open_db_readonly()
     rows = con.execute(
         "SELECT name, sql FROM sqlite_master WHERE type='table'").fetchall()
     con.close()
-    return {name: sql for name, sql in rows}
+    return {"tables": {name: sql for name, sql in rows}, "notes": NOTES}
 
 
 BLOCKED = ["insert", "update", "delete", "drop", "alter", "create",
@@ -30,7 +37,7 @@ BLOCKED = ["insert", "update", "delete", "drop", "alter", "create",
 
 @mcp.tool()
 def run_sql(query: str) -> dict:
-    """Run ONE read-only SQLite SELECT query and get up to 50 rows back. If the result has an error, read it, fix the query and try again."""
+    """Run ONE read-only SQLite SELECT query on the encounters table and get up to 50 rows back. If the result has an error, read it, fix the query and try again."""
     q = query.strip().rstrip(";")
     low = q.lower()
     if not low.startswith(("select", "with")):
@@ -54,22 +61,17 @@ def run_sql(query: str) -> dict:
 # ---------- RESOURCE: read-only information the app can load ----------
 @mcp.resource("hospital://data-dictionary")
 def data_dictionary() -> str:
-    """What each column of the patients table means."""
-    return ("patients table (300 made-up patients)\n"
-            "- age_group: age bracket such as [70-80)\n"
-            "- gender: Male or Female\n"
-            "- time_in_hospital: days spent in hospital (1-14)\n"
-            "- num_medications: number of medicines given\n"
-            "- readmitted: YES if the patient came back, otherwise NO")
+    """Notes about what the data is and how to read it."""
+    return NOTES
 
 
 # ---------- PROMPT: a ready-made template the USER can pick ----------
 @mcp.prompt()
 def readmission_report(age_group: str) -> str:
-    """A ready-made request for a short readmission report on one age group."""
-    return (f"Write a short readmission report for patients in age group "
-            f"{age_group}: their readmission rate, average hospital stay and "
-            f"average number of medications, compared with all patients.")
+    """A ready-made request for a short 30-day readmission report on one age group."""
+    return (f"Write a short report for hospital stays in age group {age_group}: "
+            f"how many stays, the 30-day readmission rate, the average time in "
+            f"hospital and the average number of medications, compared with all stays.")
 
 
 if __name__ == "__main__":

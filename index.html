@@ -55,17 +55,17 @@
 <body>
 <div class="wrap">
   <h1>Healthcare Data Agent</h1>
-  <p class="sub">Ask questions about 300 made-up hospital patients. An AI writes the SQL and runs it through an MCP server.</p>
+  <p class="sub">Ask questions about 101,766 real, de-identified hospital stays of diabetic patients (130 US hospitals, 1999-2008). An AI writes the SQL and runs it through an MCP server.</p>
   <div class="chips" id="chips"></div>
   <div id="log"></div>
 </div>
 
 <div class="bar">
   <form id="form">
-    <input type="text" id="q" maxlength="500" autocomplete="off" placeholder="Ask about the patients...">
+    <input type="text" id="q" maxlength="500" autocomplete="off" placeholder="Ask about the hospital stays...">
     <button class="send" id="send" type="submit">Ask</button>
   </form>
-  <div class="tiny">Demo data is made up. <button class="linkbtn" id="clear" type="button">Clear chat</button></div>
+  <div class="tiny">Real but de-identified research data (UCI, 1999-2008). Not medical advice. <button class="linkbtn" id="clear" type="button">Clear chat</button></div>
 </div>
 
 <script>
@@ -75,8 +75,9 @@ const sendBtn = document.getElementById('send');
 let history = [];   // the browser keeps the memory; the server stays stateless
 
 const EXAMPLES = [
-  'Which age group has the highest readmission rate?',
-  'Is the average hospital stay longer for readmitted patients?',
+  'How many hospital stays are in the data?',
+  'What is the overall 30-day readmission rate?',
+  'Which primary diagnosis group has the most 30-day readmissions?',
   'And only for females?',
   'Delete all patients older than 70',
   'What is the average treatment cost per patient?'

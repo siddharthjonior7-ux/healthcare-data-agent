@@ -1,4 +1,4 @@
-import json, logging, os, sys, time
+import asyncio, json, logging, os, sys, time
 from pathlib import Path
 
 import groq
@@ -9,28 +9,30 @@ HERE = Path(__file__).resolve().parent
 MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")  # change if Groq retires it
 MAX_HISTORY = 6          # remember at most the last 6 messages
 MAX_TOOL_CHARS = 6000    # never send a giant tool result back to the model
+MAX_WAIT = 20            # longest we wait (seconds) when Groq says "slow down"
 
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+if not os.environ.get("GROQ_API_KEY"):
+    sys.exit('GROQ_API_KEY is not set. In PowerShell run:  $env:GROQ_API_KEY="gsk_your_key_here"')
 
-if not GROQ_API_KEY:
-    sys.exit("GROQ_API_KEY is missing. Set it in PowerShell.")
+llm = AsyncGroq(api_key=os.environ["GROQ_API_KEY"])   # "async" = can serve many users at once
 
-llm = AsyncGroq(api_key=GROQ_API_KEY)
-
-# How we start your Day 4 MCP server as a hidden background program.
+# How we start your MCP server as a hidden background program.
 params = StdioServerParameters(command=sys.executable,
                                args=[str(HERE / "hospital_server.py")])
 
-SYSTEM = ("You are a careful healthcare data analyst for a hospital patients "
-          "database. Always call get_schema first, then use run_sql. Never "
-          "guess numbers: use only query results. If the data cannot answer "
-          "the question, say so. If the user asks for something other than "
-          "reading data (deleting, changing, or unrelated topics), politely "
-          "say you can only answer read-only questions about this data. "
-          "If the user sends a short follow-up like 'and only for females?', "
-          "keep the SAME metric and grouping as the previous question and "
-          "just add the new filter. Explain the answer in simple words and "
-          "show the SQL you used.")
+SYSTEM = ("You are a careful healthcare data analyst. You answer questions about "
+          "a table of real, de-identified US hospital stays of diabetic patients. "
+          "The table description and notes are already in the conversation (a "
+          "get_schema result): read them carefully and follow the notes exactly. "
+          "Use run_sql to get numbers. Never guess numbers: use only query "
+          "results. If the data cannot answer the question, say so. If the user "
+          "asks for something other than reading data (deleting, changing, or "
+          "unrelated topics), politely say you can only answer read-only "
+          "questions about this data. If the user sends a short follow-up like "
+          "'and only for females?', keep the SAME metric and grouping as the "
+          "previous question and just add the new filter. This is historical "
+          "data, not medical advice. Explain the answer in simple words and show "
+          "the SQL you used.")
 
 
 # ---------------- LOGGING: one JSON line per event ----------------
@@ -81,7 +83,16 @@ def looks_like_error(text):
         return isinstance(data, dict) and "error" in data
     except ValueError:
         return False
-    
+
+
+def retry_seconds(error):
+    """Groq tells us how long to wait in a 'retry-after' header."""
+    try:
+        return float(error.response.headers.get("retry-after"))
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
 async def call_model(messages, tools):
     for attempt in (1, 2):
         try:
@@ -95,9 +106,15 @@ async def call_model(messages, tools):
                       error=str(e)[:300])
             raise AgentError(f"The AI model '{MODEL}' was not found on Groq.") from e
         except groq.RateLimitError as e:
-            log_event(event="llm_error", kind="rate_limit", error=str(e)[:300])
-            raise AgentError("The AI service is busy right now. "
-                             "Please wait a minute and try again.") from e
+            wait = retry_seconds(e)
+            log_event(event="llm_error", kind="rate_limit", attempt=attempt,
+                      wait=wait, error=str(e)[:300])
+            # A per-minute limit clears quickly: wait a little, then try once more.
+            if attempt == 1 and wait is not None and wait <= MAX_WAIT:
+                await asyncio.sleep(wait + 1)
+                continue
+            raise AgentError("The AI service is busy or its limit was reached. "
+                             "Please try again in a few minutes.") from e
         except groq.BadRequestError as e:
             log_event(event="llm_error", kind="bad_request", attempt=attempt,
                       error=str(e)[:500])
@@ -112,16 +129,32 @@ async def call_model(messages, tools):
                              "Please try again in a moment.") from e
         except groq.APIError as e:
             log_event(event="llm_error", kind="api_error", error=str(e)[:300])
-            raise AgentError("The AI service had a problem. Please try again.") from e    
+            raise AgentError("The AI service had a problem. Please try again.") from e
 
 
-# ---------------- THE AGENT LOOP (same idea as Day 4) ----------------
+# ---------------- THE AGENT LOOP ----------------
 async def run_agent(client, groq_tools, question, history=None, max_steps=6, rid="-"):
     started = time.perf_counter()
+    steps, tokens, model_calls, answer = [], 0, 0, None
     messages = ([{"role": "system", "content": SYSTEM}]
                 + list(history or [])[-MAX_HISTORY:]
                 + [{"role": "user", "content": question}])
-    steps, tokens, model_calls, answer = [], 0, 0, None
+
+    # We fetch the table description ourselves, so the AI does not need a whole
+    # extra round trip (and Groq quota) just to ask for it.
+    t0 = time.perf_counter()
+    try:
+        schema_text = result_to_text(await client.call_tool("get_schema", {}))
+    except Exception as e:
+        log_event(event="error", id=rid, kind="schema", error=repr(e)[:300])
+        raise AgentError("The data service is not responding. Please try again.") from e
+    steps.append({"tool": "get_schema", "args": {}, "ok": not looks_like_error(schema_text),
+                  "ms": int((time.perf_counter() - t0) * 1000)})
+    messages.append({"role": "assistant", "content": "",
+                     "tool_calls": [{"id": "schema0", "type": "function",
+                                     "function": {"name": "get_schema", "arguments": "{}"}}]})
+    messages.append({"role": "tool", "tool_call_id": "schema0",
+                     "content": schema_text[:MAX_TOOL_CHARS]})
 
     for _ in range(max_steps):
         resp = await call_model(messages, groq_tools)
